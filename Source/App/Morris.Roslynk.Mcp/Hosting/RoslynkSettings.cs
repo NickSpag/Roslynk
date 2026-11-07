@@ -41,6 +41,13 @@ public sealed class RoslynkSettings
 	public int? Port { get; set; }
 
 	/// <summary>
+	/// Whether to load a solution from the compiler command lines its last build kept (<c>obj/&lt;configuration&gt;/
+	/// &lt;framework&gt;/&lt;project file&gt;.csc.rsp</c>, which hayloft keeps), when every C# project has a current
+	/// one, before the compiler argument cache and MSBuild. Absent means false.
+	/// </summary>
+	public bool? LoadFromKeptCommandLines { get; set; }
+
+	/// <summary>
 	/// Binds the 'Roslynk' section. Absent keys stay null so the Effective members own every default.
 	/// </summary>
 	public static RoslynkSettings FromConfiguration(IConfiguration configuration)

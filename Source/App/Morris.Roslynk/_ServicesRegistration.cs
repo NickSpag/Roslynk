@@ -11,6 +11,7 @@ using Morris.Roslynk.Infrastructure.Outlines;
 using Morris.Roslynk.Infrastructure.Plugins;
 using Morris.Roslynk.Infrastructure.Projections;
 using Morris.Roslynk.Infrastructure.Resolution;
+using Morris.Roslynk.Infrastructure.Workspaces;
 using Morris.Roslynk.Infrastructure.Writing;
 
 namespace Morris.Roslynk;
@@ -39,9 +40,11 @@ public static class ServicesRegistration
 	{
 		services.AddSingleton(responseBudget ?? ResponseBudget.Default);
 		services.AddSingleton(loadWaitTimeout ?? LoadWaitTimeout.Default);
+		// Every registered ISolutionSource is tried, in registration order, before the compiler argument cache and MSBuild.
 		services.AddSingleton(provider => new InstanceRegistry(
 			provider.GetRequiredService<LoadWaitTimeout>(),
-			provider.GetRequiredService<SolutionEventPublisher>()));
+			provider.GetRequiredService<SolutionEventPublisher>(),
+			provider.GetServices<ISolutionSource>()));
 		services.AddSingleton<DiagnosticsService>();
 		services.AddSingleton<SymbolResolver>();
 		services.AddSingleton<ProjectionService>();

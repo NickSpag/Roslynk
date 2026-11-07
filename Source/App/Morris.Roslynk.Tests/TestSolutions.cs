@@ -563,6 +563,52 @@ internal static class TestSolutions
 		return solutionPath;
 	}
 
+	/// <summary>
+	/// The MSBuild target a build uses to keep each project's compiler command line, one argument per line, in
+	/// <c>obj/&lt;configuration&gt;/&lt;framework&gt;/&lt;project file&gt;.csc.rsp</c>, as
+	/// <see cref="Morris.Roslynk.Infrastructure.Workspaces.KeptCommandLines"/> reads it (hayloft keeps the same file).
+	/// </summary>
+	public const string KeepCompilerCommandLineTargets = """
+		<Project>
+		  <PropertyGroup>
+		    <ProvideCommandLineArgs>true</ProvideCommandLineArgs>
+		  </PropertyGroup>
+		  <Target Name="KeepCompilerCommandLine" AfterTargets="CoreCompile"
+		          Condition="'$(DesignTimeBuild)' != 'true' and '@(CscCommandLineArgs)' != ''">
+		    <WriteLinesToFile File="$(IntermediateOutputPath)$(MSBuildProjectFile).csc.rsp"
+		                      Lines="@(CscCommandLineArgs)" Overwrite="true" />
+		  </Target>
+		</Project>
+		""";
+
+	/// <summary>
+	/// A scratch copy of a fixture built (Debug) with <see cref="KeepCompilerCommandLineTargets"/> as its
+	/// Directory.Build.targets, so every project has a current kept command line.
+	/// </summary>
+	public static string CreateScratchBuiltKeepingCommandLines(string fixtureName, string solutionFile)
+	{
+		string path = CreateScratch(fixtureName, solutionFile);
+		File.WriteAllText(Path.Combine(Path.GetDirectoryName(path)!, "Directory.Build.targets"), KeepCompilerCommandLineTargets);
+		Build(path);
+		return path;
+	}
+
+	/// <summary>
+	/// <see cref="CreateScratchLinkedSolution"/>, built keeping each compiler command line. Lib, then App, rather than
+	/// the solution: a solution build can build Lib for App's reference while it builds Lib itself, and the two race to
+	/// write the same deps.json. Without restoring again, which would rewrite Lib's project.assets.json after Lib's
+	/// command line was kept.
+	/// </summary>
+	public static string CreateScratchLinkedSolutionKeepingCommandLines()
+	{
+		string solutionPath = CreateScratchLinkedSolution();
+		string root = Path.GetDirectoryName(solutionPath)!;
+		File.WriteAllText(Path.Combine(root, "Directory.Build.targets"), KeepCompilerCommandLineTargets);
+		RunDotnet("build --no-restore", Path.Combine(root, "Lib", "Lib.csproj"));
+		RunDotnet("build --no-restore", Path.Combine(root, "App", "App.csproj"));
+		return solutionPath;
+	}
+
 	private static string CreateScratch(string fixtureName, string solutionFile)
 	{
 		string sourceDir = Path.Combine(FindTestFixturesRoot(), fixtureName);

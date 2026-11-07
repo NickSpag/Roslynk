@@ -1,3 +1,4 @@
+using Microsoft.CodeAnalysis.MSBuild;
 using Morris.Roslynk.Infrastructure.Diagnostics;
 using Morris.Roslynk.Infrastructure.Observability;
 using Morris.Roslynk.Infrastructure.Watching;
@@ -18,12 +19,23 @@ public sealed class InstanceRegistry : IDisposable
 	private readonly ConcurrentDictionary<SolutionKey, Lazy<RoslynInstance>> Instances = new();
 	private readonly LoadWaitTimeout LoadWaitTimeout;
 	private readonly ISolutionPublicationListener? SolutionEvents;
+	private readonly IReadOnlyList<ISolutionSource> Sources;
 
-	public InstanceRegistry(LoadWaitTimeout? loadWaitTimeout = null, ISolutionPublicationListener? solutionEvents = null)
+	/// <param name="loadWaitTimeout">How long data tools wait for an initial load; 30 seconds when absent.</param>
+	/// <param name="solutionEvents">Told of every publication and eviction, for plugins' solution events.</param>
+	/// <param name="sources">
+	/// Tried in order before the compiler argument cache and MSBuild on every load and reload of every solution.
+	/// </param>
+	public InstanceRegistry(LoadWaitTimeout? loadWaitTimeout = null, ISolutionPublicationListener? solutionEvents = null, IEnumerable<ISolutionSource>? sources = null)
 	{
 		LoadWaitTimeout = loadWaitTimeout ?? LoadWaitTimeout.Default;
 		SolutionEvents = solutionEvents;
+		Sources = sources?.ToArray() ?? [];
 	}
+
+	/// <summary>The one load step every initial load, rebuild and reload of <paramref name="key"/> runs.</summary>
+	private Func<IProgress<ProjectLoadProgress>, Task<SolutionWorkspace>> Loader(SolutionKey key) =>
+		progress => SolutionWorkspace.LoadAsync(key.FilePath, Sources, progress);
 
 	/// <summary>The file paths of the solutions currently open, whether they are loading, ready, or faulted.</summary>
 	public IReadOnlyList<string> OpenSolutionPaths => Instances.Keys.Select(key => key.FilePath).ToArray();
@@ -71,7 +83,7 @@ public sealed class InstanceRegistry : IDisposable
 
 			// BeginRebuild clears the dirty flag immediately, so concurrent or repeat reads queue at most one reload.
 			if (instance.IsDirty && instance.CurrentModel.Solution is not null)
-				instance.BeginRebuild(progress => SolutionWorkspace.LoadAsync(key.FilePath, progress), AttachWatcher);
+				instance.BeginRebuild(Loader(key), AttachWatcher);
 
 			instance.Touch();
 			return instance;
@@ -101,7 +113,7 @@ public sealed class InstanceRegistry : IDisposable
 
 			using (RoslynkActivitySource.Instance.StartActivity($"{nameof(RoslynInstance)}.{nameof(RoslynInstance.EnsureRebuiltAsync)}"))
 			{
-				await instance.EnsureRebuiltAsync(progress => SolutionWorkspace.LoadAsync(key.FilePath, progress), AttachWatcher);
+				await instance.EnsureRebuiltAsync(Loader(key), AttachWatcher);
 			}
 
 			// Build output is invisible to the watcher, so a generator DLL built or rebuilt since the last use is
@@ -151,7 +163,7 @@ public sealed class InstanceRegistry : IDisposable
 		if (SolutionEvents is { } solutionEvents)
 			instance.SetPublicationListener(solutionEvents);
 		instance.BeginInitialLoad(
-			loader: progress => SolutionWorkspace.LoadAsync(key.FilePath, progress),
+			loader: Loader(key),
 			onReady: AttachWatcher);
 		return instance;
 	}
@@ -204,7 +216,7 @@ public sealed class InstanceRegistry : IDisposable
 		RoslynInstance instance = GetOrCreate(key);
 
 		if (instance.CurrentModel.Solution is not null)
-			instance.BeginRebuild(progress => SolutionWorkspace.LoadAsync(key.FilePath, progress), AttachWatcher);
+			instance.BeginRebuild(Loader(key), AttachWatcher);
 
 		instance.Touch();
 		return instance;

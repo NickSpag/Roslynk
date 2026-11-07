@@ -2,6 +2,7 @@ using Morris.Roslynk;
 using Morris.Roslynk.Infrastructure.Observability;
 using Morris.Roslynk.Infrastructure.Outlines;
 using Morris.Roslynk.Infrastructure.Plugins;
+using Morris.Roslynk.Infrastructure.Workspaces;
 using Morris.Roslynk.Mcp;
 using Morris.Roslynk.Mcp.Hosting;
 using Morris.Roslynk.Mcp.Observability;
@@ -52,6 +53,8 @@ builder.Services.AddRoslynk(
 	settings.EffectiveLoadWaitTimeout,
 	settings.EffectivePluginStartupTimeout);
 builder.Services.AddSingleton(settings);
+if (settings.LoadFromKeptCommandLines == true)
+	builder.Services.AddSingleton<ISolutionSource, KeptCommandLineSource>();
 builder.Services.AddHostedService<IdleEvictionService>();
 
 builder.Services

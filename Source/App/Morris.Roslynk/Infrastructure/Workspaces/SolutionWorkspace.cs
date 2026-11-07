@@ -54,6 +54,19 @@ public sealed class SolutionWorkspace : IDisposable
 	/// </summary>
 	public bool LoadedFromCache { get; private init; }
 
+	/// <summary>
+	/// What produced the solution: an <see cref="ISolutionSource"/>'s <see cref="ISolutionSource.Name"/>,
+	/// <see cref="LoadedByCache"/> or <see cref="LoadedByMSBuild"/>.
+	/// </summary>
+	public string LoadedBy { get; private init; } = LoadedByMSBuild;
+
+	public const string LoadedByMSBuild = "msbuild";
+
+	public const string LoadedByCache = "compiler-argument-cache";
+
+	/// <summary>The source that produced the solution, on the load's trace span.</summary>
+	private const string LoadedByTag = "roslynk.load.loaded_by";
+
 	/// <summary>Why a load did not use or did not fill the compiler argument cache, on its trace span.</summary>
 	private const string ReasonTag = "roslynk.load.cache_reason";
 
@@ -80,14 +93,34 @@ public sealed class SolutionWorkspace : IDisposable
 		string solutionPath,
 		IProgress<ProjectLoadProgress>? progress = null,
 		CancellationToken cancellationToken = default) =>
-		LoadAsync(solutionPath, CompilerArgumentCache.Default, progress, cancellationToken);
+		LoadAsync(solutionPath, [], CompilerArgumentCache.Default, progress, cancellationToken);
+
+	/// <summary>
+	/// Loads through the first of <paramref name="sources"/> that produces the solution, otherwise the compiler
+	/// argument cache, otherwise MSBuild.
+	/// </summary>
+	public static Task<SolutionWorkspace> LoadAsync(
+		string solutionPath,
+		IReadOnlyList<ISolutionSource> sources,
+		IProgress<ProjectLoadProgress>? progress = null,
+		CancellationToken cancellationToken = default) =>
+		LoadAsync(solutionPath, sources, CompilerArgumentCache.Default, progress, cancellationToken);
+
+	internal static Task<SolutionWorkspace> LoadAsync(
+		string solutionPath,
+		CompilerArgumentCache cache,
+		IProgress<ProjectLoadProgress>? progress = null,
+		CancellationToken cancellationToken = default) =>
+		LoadAsync(solutionPath, [], cache, progress, cancellationToken);
 
 	internal static async Task<SolutionWorkspace> LoadAsync(
 		string solutionPath,
+		IReadOnlyList<ISolutionSource> sources,
 		CompilerArgumentCache cache,
 		IProgress<ProjectLoadProgress>? progress = null,
 		CancellationToken cancellationToken = default)
 	{
+		ArgumentNullException.ThrowIfNull(sources);
 		if (solutionPath is null)
 			throw new ArgumentNullException(nameof(solutionPath));
 
@@ -101,6 +134,36 @@ public sealed class SolutionWorkspace : IDisposable
 			using (Activity? msbuildActivity = RoslynkActivitySource.Instance.StartActivity("msbuild_register"))
 			{
 				MsBuildRegistrar.EnsureRegistered();
+			}
+
+			foreach (ISolutionSource source in sources)
+			{
+				SolutionSourceResult sourced;
+				using (Activity? sourceActivity = RoslynkActivitySource.Instance.StartActivity("solution_source_load"))
+				{
+					sourceActivity?.SetTag(LoadedByTag, source.Name);
+					try
+					{
+						sourced = await source.TryLoadAsync(solutionPath, cancellationToken);
+					}
+					catch (Exception exception) when (exception is not OperationCanceledException)
+					{
+						sourced = SolutionSourceResult.NotLoaded($"the {source.Name} solution source failed: {exception.Message}");
+						loadDiagnostics.Add(sourced.Reason);
+					}
+
+					sourceActivity?.SetTag(ReasonTag, sourced.Reason);
+				}
+
+				if (sourced is not { Workspace: Workspace sourceWorkspace, Solution: Solution sourceSolution })
+					continue;
+
+				foreach (string diagnostic in sourced.LoadDiagnostics)
+					loadDiagnostics.Add(diagnostic);
+
+				loadActivity?.SetTag(LoadedByTag, source.Name);
+				loadActivity?.SetTag(ActivityTags.ProjectCountTag, sourceSolution.Projects.Count());
+				return await CompleteAsync(sourceWorkspace, sourceSolution, solutionPath, loadDiagnostics, sourced.LoadWarnings, source.Name, cancellationToken);
 			}
 
 			// A design-time build of every project takes about a quarter of a second each; an earlier load's compiler
@@ -119,7 +182,8 @@ public sealed class SolutionWorkspace : IDisposable
 					loadDiagnostics.Add(diagnostic);
 
 				loadActivity?.SetTag(ActivityTags.ProjectCountTag, cached.Solution.Projects.Count());
-				return await CompleteAsync(cachedWorkspace, cached.Solution, solutionPath, loadDiagnostics, cached.LoadWarnings, loadedFromCache: true, cancellationToken);
+				loadActivity?.SetTag(LoadedByTag, LoadedByCache);
+				return await CompleteAsync(cachedWorkspace, cached.Solution, solutionPath, loadDiagnostics, cached.LoadWarnings, LoadedByCache, cancellationToken);
 			}
 
 			cachedWorkspace.Dispose();
@@ -209,7 +273,8 @@ public sealed class SolutionWorkspace : IDisposable
 				}
 
 				loadActivity?.SetTag(ActivityTags.ProjectCountTag, solution.Projects.Count());
-				return await CompleteAsync(workspace, solution, solutionPath, loadDiagnostics, loadWarnings, loadedFromCache: false, cancellationToken);
+				loadActivity?.SetTag(LoadedByTag, LoadedByMSBuild);
+				return await CompleteAsync(workspace, solution, solutionPath, loadDiagnostics, loadWarnings, LoadedByMSBuild, cancellationToken);
 			}
 		}
 	}
@@ -224,7 +289,7 @@ public sealed class SolutionWorkspace : IDisposable
 		string solutionPath,
 		ConcurrentBag<string> loadDiagnostics,
 		IReadOnlyList<string> loadWarnings,
-		bool loadedFromCache,
+		string loadedBy,
 		CancellationToken cancellationToken)
 	{
 		// Shadow-copy remap MUST precede the Razor augmentation: AugmentAsync requests compilations,
@@ -247,7 +312,8 @@ public sealed class SolutionWorkspace : IDisposable
 
 		return new SolutionWorkspace(workspace, solution, loadDiagnostics.ToArray(), loadWarnings, trackedAnalyzers, razor)
 		{
-			LoadedFromCache = loadedFromCache,
+			LoadedFromCache = loadedBy == LoadedByCache,
+			LoadedBy = loadedBy,
 		};
 	}
 
