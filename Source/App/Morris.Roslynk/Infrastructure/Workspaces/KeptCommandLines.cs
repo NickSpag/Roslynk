@@ -1,5 +1,8 @@
+using System.Diagnostics;
+using System.Text.Json;
 using System.Xml.Linq;
 using Microsoft.CodeAnalysis;
+using Microsoft.Extensions.Logging;
 
 namespace Morris.Roslynk.Infrastructure.Workspaces;
 
@@ -17,7 +20,8 @@ namespace Morris.Roslynk.Infrastructure.Workspaces;
 /// </para>
 /// <para>
 /// All or nothing: the solution is built this way only when every C# project in it has a current file for each of
-/// its target frameworks; otherwise <see cref="TryLoad"/> returns null with the first reason, and the caller loads
+/// its target frameworks (those its restore recorded in <c>project.assets.json</c>; a folder an earlier target
+/// framework's build left under <c>obj/</c> is not read); otherwise <see cref="TryLoad"/> returns null with the first reason, and the caller loads
 /// through MSBuildWorkspace. A file is current when it is not older than the assembly compiled beside it (every
 /// compile rewrites both), the project file, the <c>Directory.*.props</c>/<c>.targets</c> above it and its
 /// <c>project.assets.json</c>, and when no C# file in the project's folder that it does not list is newer than it
@@ -71,8 +75,13 @@ internal static class KeptCommandLines
 
 			string configurationFolder = Path.Combine(Path.GetDirectoryName(projectFile)!, "obj", Configuration);
 			string fileName = Path.GetFileName(projectFile) + FileSuffix;
+			// Only the frameworks the project targets now. A build of an earlier target framework leaves its folder
+			// and command line behind (a checkout that moves between commits either side of a framework upgrade has
+			// both net10.0 and net11.0 under obj/), and that command line describes a project that no longer exists.
+			IReadOnlyList<string>? targeted = TargetFrameworks(projectFile);
 			string[] found = Directory.Exists(configurationFolder)
 				? Directory.GetDirectories(configurationFolder)
+					.Where(framework => targeted is null || targeted.Contains(Path.GetFileName(framework), StringComparer.OrdinalIgnoreCase))
 					.Select(framework => Path.Combine(framework, fileName))
 					.Where(File.Exists)
 					.Order(StringComparer.Ordinal)
@@ -81,6 +90,14 @@ internal static class KeptCommandLines
 			if (found.Length == 0)
 			{
 				reason = $"{Path.GetFileName(projectFile)} has no kept compiler command line";
+				return null;
+			}
+
+			if (targeted is not null && found.Length < targeted.Count)
+			{
+				string missing = targeted.First(framework => !found.Any(commandLine =>
+					string.Equals(Path.GetFileName(Path.GetDirectoryName(commandLine)!), framework, StringComparison.OrdinalIgnoreCase)));
+				reason = $"{Path.GetFileName(projectFile)} has no kept compiler command line for {missing}";
 				return null;
 			}
 
@@ -303,6 +320,43 @@ internal static class KeptCommandLines
 		}
 	}
 
+	/// <summary>
+	/// The project's target frameworks as its restore recorded them in <c>obj/project.assets.json</c>, each by the
+	/// name its output folder has (the <c>TargetFramework</c> as the project writes it); null when the project has
+	/// not been restored or the file cannot be read, and every framework folder is then taken as targeted.
+	/// </summary>
+	private static IReadOnlyList<string>? TargetFrameworks(string projectFile)
+	{
+		string assets = Path.Combine(Path.GetDirectoryName(projectFile)!, "obj", "project.assets.json");
+		if (!File.Exists(assets))
+			return null;
+
+		try
+		{
+			using FileStream stream = File.OpenRead(assets);
+			using JsonDocument json = JsonDocument.Parse(stream);
+			if (!json.RootElement.TryGetProperty("project", out JsonElement project)
+				|| !project.TryGetProperty("frameworks", out JsonElement frameworks)
+				|| frameworks.ValueKind != JsonValueKind.Object)
+				return null;
+
+			string[] names = frameworks.EnumerateObject()
+				.Select(framework =>
+					framework.Value.ValueKind == JsonValueKind.Object
+					&& framework.Value.TryGetProperty("targetAlias", out JsonElement alias)
+					&& alias.GetString() is { Length: > 0 } written
+						? written
+						: framework.Name)
+				.Distinct(StringComparer.OrdinalIgnoreCase)
+				.ToArray();
+			return names.Length == 0 ? null : names;
+		}
+		catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException)
+		{
+			return null;
+		}
+	}
+
 	/// <summary>The C# files under a project's folder, less build output and the folders the SDK's default globs leave out.</summary>
 	private static IEnumerable<string> SourcesOnDisk(string projectDirectory)
 	{
@@ -343,22 +397,30 @@ internal static class KeptCommandLines
 
 /// <summary>
 /// The <see cref="ISolutionSource"/> for <see cref="KeptCommandLines"/>: loads a solution from the compiler command
-/// lines its last build kept, when every C# project has a current one.
+/// lines its last build kept, when every C# project has a current one. Logs which way each load went, with the
+/// reason when the command lines were not used: nothing else says why a load took a design-time build's time.
 /// </summary>
-public sealed class KeptCommandLineSource : ISolutionSource
+public sealed class KeptCommandLineSource(ILogger<KeptCommandLineSource>? logger = null) : ISolutionSource
 {
 	public string Name => "kept-command-lines";
 
 	public Task<SolutionSourceResult> TryLoadAsync(string solutionPath, CancellationToken cancellationToken)
 	{
+		Stopwatch stopwatch = Stopwatch.StartNew();
 		var workspace = new AdhocWorkspace();
 		Solution? solution = KeptCommandLines.TryLoad(workspace, solutionPath, out string reason);
 		if (solution is null)
 		{
 			workspace.Dispose();
+			logger?.LogInformation(
+				"Kept command lines not used for {SolutionPath} ({Reason}); it loads through the compiler argument cache or MSBuild.",
+				solutionPath, reason);
 			return Task.FromResult(SolutionSourceResult.NotLoaded(reason));
 		}
 
+		logger?.LogInformation(
+			"Loaded {SolutionPath} from kept command lines: {ProjectCount} projects in {Seconds:F1}s.",
+			solutionPath, solution.ProjectIds.Count, stopwatch.Elapsed.TotalSeconds);
 		return Task.FromResult(SolutionSourceResult.Loaded(workspace, solution));
 	}
 }

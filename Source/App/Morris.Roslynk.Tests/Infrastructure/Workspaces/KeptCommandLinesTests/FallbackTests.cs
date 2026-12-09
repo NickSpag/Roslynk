@@ -19,7 +19,7 @@ public class FallbackTests
 		Assert.Equal("kept-command-lines", subject.LoadedBy);
 		Project app = Assert.Single(subject.Solution.Projects, p => p.Name == "App");
 		ProjectReference reference = Assert.Single(app.ProjectReferences);
-		Assert.Equal("Lib(net10.0)", subject.Solution.GetProject(reference.ProjectId)?.Name);
+		Assert.Equal("Lib", subject.Solution.GetProject(reference.ProjectId)?.Name);
 	}
 
 	[Fact]
@@ -55,7 +55,7 @@ public class FallbackTests
 	{
 		// A build without the target recompiles (an option changed, say) and leaves the old command line behind.
 		string solutionPath = TestSolutions.CreateScratchLinkedSolutionKeepingCommandLines();
-		Touch(Path.Combine(Path.GetDirectoryName(solutionPath)!, "App", "obj", "Debug", "net10.0", "App.dll"));
+		Touch(Path.Combine(Path.GetDirectoryName(KeptCommandLineOf(solutionPath, "App"))!, "App.dll"));
 
 		AssertFallsBack(solutionPath, "App.csproj was compiled after its command line was kept");
 	}
@@ -84,6 +84,44 @@ public class FallbackTests
 	}
 
 	[Fact]
+	public void WhenAnEarlierTargetFrameworksBuildIsLeftBehind_ThenItsCommandLineIsNotRead()
+	{
+		// A checkout that moves between commits either side of a framework upgrade keeps the earlier framework's
+		// folder under obj/, with a command line older than the project file that replaced its framework.
+		string solutionPath = TestSolutions.CreateScratchLinkedSolutionKeepingCommandLines();
+		string current = Path.GetDirectoryName(KeptCommandLineOf(solutionPath, "App"))!;
+		string earlier = Path.Combine(Path.GetDirectoryName(current)!, "net8.0");
+		Directory.CreateDirectory(earlier);
+		foreach (string file in Directory.GetFiles(current))
+		{
+			string copy = Path.Combine(earlier, Path.GetFileName(file));
+			File.Copy(file, copy);
+			File.SetLastWriteTimeUtc(copy, DateTime.UtcNow.AddDays(-30));
+		}
+
+		using var workspace = new AdhocWorkspace();
+		Solution? solution = KeptCommandLines.TryLoad(workspace, solutionPath, out string reason);
+
+		Assert.Equal("", reason);
+		Project app = Assert.Single(solution!.Projects, p => p.FilePath!.EndsWith("App.csproj", StringComparison.Ordinal));
+		Assert.Equal("App", app.Name);
+	}
+
+	[Fact]
+	public void WhenATargetFrameworkHasNoCommandLine_ThenNothingIsLoadedFromThem()
+	{
+		// The restore records a second target framework that no build has kept a command line for; loading the one
+		// that was kept would leave the solution without the other framework's project.
+		string solutionPath = TestSolutions.CreateScratchLinkedSolutionKeepingCommandLines();
+		string assets = Path.Combine(Path.GetDirectoryName(solutionPath)!, "Lib", "obj", "project.assets.json");
+		var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(assets))!;
+		json["project"]!["frameworks"]!["net8.0"] = new System.Text.Json.Nodes.JsonObject { ["targetAlias"] = "net8.0" };
+		File.WriteAllText(assets, json.ToJsonString());
+
+		AssertFallsBack(solutionPath, "Lib.csproj has no kept compiler command line for net8.0");
+	}
+
+	[Fact]
 	public void WhenAListedSourceFileIsDeleted_ThenNothingIsLoadedFromThem()
 	{
 		string solutionPath = TestSolutions.CreateScratchLinkedSolutionKeepingCommandLines();
@@ -101,6 +139,10 @@ public class FallbackTests
 		Assert.Null(solution);
 		Assert.Equal(expectedReason, reason);
 	}
+
+	/// <summary>The one command line a build kept for a project of the solution.</summary>
+	private static string KeptCommandLineOf(string solutionPath, string project) =>
+		Assert.Single(Directory.GetFiles(Path.Combine(Path.GetDirectoryName(solutionPath)!, project, "obj"), "*" + KeptCommandLines.FileSuffix, SearchOption.AllDirectories));
 
 	/// <summary>Moves a file's time past everything the build wrote.</summary>
 	private static void Touch(string path) => File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(1));
